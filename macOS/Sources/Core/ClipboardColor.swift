@@ -29,7 +29,11 @@ package struct ClipboardColor: Equatable {
         }
         if n == 3 { bits = (bits << 4) | 0xF } else if n == 6 { bits = (bits << 8) | 0xFF }
         let short = n <= 4, step: UInt32 = short ? 4 : 8
-        func ch(_ i: UInt32) -> CGFloat { CGFloat(short ? ((bits >> (i * step)) & 0xF) * 17 : (bits >> (i * step)) & 0xFF) / 255 }
+        func ch(_ i: UInt32) -> CGFloat {
+            let shifted: UInt32 = bits >> (i * step)
+            let channel: UInt32 = short ? (shifted & 0xF) * 17 : shifted & 0xFF
+            return CGFloat(channel) / 255
+        }
         return Self(red: ch(3), green: ch(2), blue: ch(1), alpha: ch(0))
     }
 
