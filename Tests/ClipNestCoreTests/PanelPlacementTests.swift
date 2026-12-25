@@ -6,15 +6,18 @@ import XCTest
 final class PanelPlacementTests: XCTestCase {
     private let margin: CGFloat = 8
     private let gap: CGFloat = 12
+    private let visible = CGRect(x: -1440, y: 25, width: 1440, height: 875)
+    private let full = CGSize(width: 460, height: 620)
+    private let short = CGSize(width: 460, height: 160)
+    private var area: CGRect { visible.insetBy(dx: margin, dy: margin) }
+
+    private func placement(at cursor: CGPoint, in frame: CGRect? = nil, height: CGFloat? = nil) -> PanelPlacement {
+        PanelPlacement(cursor: cursor, visibleFrame: frame ?? visible, height: height ?? full.height, margin: margin, gap: gap)
+    }
 
     func testSecondaryScreenBelowAboveAndExpansion() {
-        let visible = CGRect(x: -1440, y: 25, width: 1440, height: 875)
-        let area = visible.insetBy(dx: margin, dy: margin)
-        let full = CGSize(width: 460, height: 620)
-        let short = CGSize(width: 460, height: 160)
-
         let cursor = CGPoint(x: -900, y: 800)
-        let below = PanelPlacement(cursor: cursor, visibleFrame: visible, height: full.height, margin: margin, gap: gap)
+        let below = placement(at: cursor)
         for size in [full, short, full] {
             let frame = below.frame(for: size)
             XCTAssertEqual(frame.origin.x, cursor.x)
@@ -23,7 +26,7 @@ final class PanelPlacementTests: XCTestCase {
         }
 
         let bottom = CGPoint(x: -60, y: 250)
-        let above = PanelPlacement(cursor: bottom, visibleFrame: visible, height: full.height, margin: margin, gap: gap)
+        let above = placement(at: bottom)
         for size in [full, short, full] {
             let frame = above.frame(for: size)
             XCTAssertEqual(frame.minY, bottom.y + gap)
@@ -31,28 +34,17 @@ final class PanelPlacementTests: XCTestCase {
             XCTAssertEqual(frame.size, size)
         }
 
-        let loading = PanelPlacement(cursor: bottom, visibleFrame: visible, height: short.height, margin: margin, gap: gap)
-        let expanded = loading.frame(for: full)
+        let expanded = placement(at: bottom, height: short.height).frame(for: full)
         XCTAssertEqual(expanded.maxY, bottom.y - gap)
         XCTAssertEqual(expanded.minY, area.minY)
         XCTAssertLessThan(expanded.height, full.height)
     }
 
     func testSmallScreenClampingAndAfterDrag() {
-        let visible = CGRect(x: -1440, y: 25, width: 1440, height: 875)
-        let area = visible.insetBy(dx: margin, dy: margin)
-        let full = CGSize(width: 460, height: 620)
-        let short = CGSize(width: 460, height: 160)
-
         let small = CGRect(x: 0, y: -400, width: 400, height: 300)
         let smallArea = small.insetBy(dx: margin, dy: margin)
-        for point in [
-            CGPoint(x: small.minX, y: small.minY),
-            CGPoint(x: small.maxX, y: small.maxY),
-            CGPoint(x: small.midX, y: small.midY)
-        ] {
-            let frame = PanelPlacement(cursor: point, visibleFrame: small, height: full.height, margin: margin, gap: gap)
-                .frame(for: full)
+        for point in [CGPoint(x: small.minX, y: small.minY), CGPoint(x: small.maxX, y: small.maxY), CGPoint(x: small.midX, y: small.midY)] {
+            let frame = placement(at: point, in: small).frame(for: full)
             XCTAssertTrue(smallArea.contains(frame))
             XCTAssertEqual(frame.width, smallArea.width)
             XCTAssertGreaterThan(frame.height, 0)

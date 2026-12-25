@@ -369,8 +369,18 @@ enum StorageMetadataTests {
                               (imageEmptyID, imageEmpty), (imageIndexedID, imageIndexed)] {
             try Tests.expect(try store.payload(for: id) == payload, "按需读取并校验 v4 完整负载：\(id)")
         }
-        try Tests.expect(try Tests.number(db, "SELECT count(*) FROM (SELECT * FROM original_records EXCEPT SELECT * FROM records)") == 0 &&
-                         Tests.number(db, "SELECT count(*) FROM (SELECT * FROM original_archive EXCEPT SELECT * FROM damaged_records)") == 0,
+        // 先在建样本的连接读取主表，刷新另一连接迁移后的表结构。
+        try Tests.expect(try Tests.number(db, "SELECT count(*) FROM records") == 5 &&
+                         Tests.number(db, "SELECT count(*) FROM damaged_records") == 1, "保留原有行数")
+        let columns = "id,kind,width,height,history_rank,history_at,favorite_rank,favorite_at,source_app,tags,ocr_text,text,thumb,html,rtf,png"
+        try Tests.expect(try Tests.number(db, "SELECT count(*) FROM (SELECT * FROM original_records EXCEPT SELECT \(columns) FROM records)") == 0 &&
+                         Tests.number(db, "SELECT count(*) FROM (SELECT * FROM original_archive EXCEPT SELECT \(columns) FROM damaged_records)") == 0 &&
+                         Tests.number(db, "SELECT count(*) FROM records WHERE favorite_name IS NOT NULL") == 0 &&
+                         Tests.number(db, "SELECT count(*) FROM damaged_records WHERE favorite_name IS NOT NULL") == 0,
                          "打开冻结 v4 数据库时不改写已有密文或归档记录")
+        try store.setFavoriteName("旧版收藏", for: store.favorites[0].id)
+        let reopened = try HistoryStore(url: url, key: key)
+        try reopened.load()
+        try Tests.expect(reopened.favorites.first?.favoriteName == "旧版收藏", "原位扩展后重新打开收藏名称")
     }
 }

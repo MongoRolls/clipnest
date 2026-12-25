@@ -3,19 +3,34 @@ import CryptoKit
 
 @MainActor
 enum HistoryStoreTests {
+    static func errorLogPrivacy(_ directory: URL) throws {
+        let paths = AppPaths(directory: directory)
+        let missing = directory.appendingPathComponent("用户文件名-\(UUID().uuidString)")
+        let read = Result { try Data(contentsOf: missing) }
+        guard case .failure(let error) = read else { throw AppError("测试目录意外包含待读取的文件") }
+        let failure = error as NSError
+        try ErrorLog(directory: directory).append("打开文件", failure)
+        let text = try String(contentsOf: paths.errorLog, encoding: .utf8)
+        let fields = " 打开文件 \(failure.domain) \(failure.code)\n"
+        try Tests.expect(text.hasSuffix(fields), "日志应保留操作名、错误域和错误码")
+        let timestamp = text.dropLast(fields.count)
+        let format = #"\A\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}\z"#
+        try Tests.expect(timestamp.range(of: format, options: .regularExpression) != nil,
+                         "日志除时间和诊断字段外不得包含错误描述或路径")
+        let mode = try FileManager.default.attributesOfItem(atPath: paths.errorLog.path)[.posixPermissions] as? Int
+        try Tests.expect(mode == 0o600, "错误日志仅允许当前用户读写")
+    }
+
     static func membership(_ directory: URL) throws {
-        let url = directory.appendingPathComponent("history.db")
-        let key = SymmetricKey(size: .bits256)
-        let store = try HistoryStore(url: url, key: key)
+        let (store, url, key) = try Tests.makeStore(in: directory)
         let db = try HistoryDatabase(url)
         let lines = Set(try TestProject.source("App").split(separator: "\n").map(String.init)).sorted()
         let count = store.historyLimit + 2
         try Tests.expect(lines.count >= count, "源码夹具有足够不同的行")
-        var ids = [String]()
-        for line in lines.prefix(count) {
+        var ids = try lines.prefix(count).map { line -> String in
             let entry = try store.save(.text(line))
             try store.addFavorite(entry.id)
-            ids.append(entry.id)
+            return entry.id
         }
         try store.addFavorite(ids.last!)
         try Tests.rejects("收藏不存在的历史") { try store.addFavorite("missing") }
@@ -28,15 +43,13 @@ enum HistoryStoreTests {
         try Tests.expect(try store.load().map(\.id) == expectedHistory, "启动时按顺位裁剪")
         try Tests.expect(try Tests.number(db, "SELECT COUNT(*) FROM records WHERE history_rank IS NOT NULL") == store.historyLimit, "裁剪写回磁盘")
         try Tests.expect(store.favorites.map(\.id) == ids, "裁剪时保留收藏")
-        let first = store.favorites[0]
-        let date = first.date
+        let first = store.favorites[0], date = first.date
         try store.recordUse(of: first)
         try Tests.expect(store.entries.first?.id == first.id && store.favorites[0].date == date, "从收藏回到历史且保留收藏日期")
         let duplicate = try store.save(.text(lines[0]))
         try Tests.expect(duplicate.id == first.id && store.entries.count == store.historyLimit, "重复复制合并")
         try store.moveFavorite(ids[0], relativeTo: ids[2], insertAfter: true)
-        let moved = ids.removeFirst()
-        ids.insert(moved, at: 2)
+        ids.insert(ids.removeFirst(), at: 2)
         let reopened = try HistoryStore(url: url, key: key)
         try Tests.expect(try reopened.load().map(\.id) == store.entries.map(\.id) && reopened.favorites.map(\.id) == ids, "重开保留历史与拖动后的收藏顺序")
         try reopened.delete(duplicate.id)
@@ -50,18 +63,11 @@ enum HistoryStoreTests {
     }
 
     static func favoriteCopies(_ directory: URL) throws {
-        let url = directory.appendingPathComponent("history.db")
-        let key = SymmetricKey(size: .bits256)
-        let store = try HistoryStore(url: url, key: key)
-        let picture = try Tests.icon()
-        let sourceText = try TestProject.source("App")
-        let rich = try Tests.richText()
+        let (store, url, key) = try Tests.makeStore(in: directory)
+        let picture = try Tests.icon(), sourceText = try TestProject.source("App"), rich = try Tests.richText()
         guard case let .text(_, html?, rtf?) = rich else { throw AppError("富文本缺少格式。") }
         let payloads: [Payload] = [.text(sourceText), .files([directory.path]), picture, rich]
-        for payload in payloads {
-            let entry = try store.save(payload)
-            try store.addFavorite(entry.id)
-        }
+        for payload in payloads { try store.addFavorite(try store.save(payload).id) }
         try store.clear()
         let wrong = try HistoryStore(url: url, key: SymmetricKey(size: .bits256))
         try Tests.rejects("收藏密钥错误") { _ = try wrong.load() }
@@ -83,7 +89,7 @@ enum HistoryStoreTests {
         }
         let db = try HistoryDatabase(url)
         try Tests.expect(try Tests.number(db, "SELECT COUNT(*) FROM records WHERE thumb IS NOT NULL AND substr(thumb,1,8)<>?", [.blob(Data(png.prefix(8)) as NSData)]) == 1,
-                   "缩略图列中不含明文 PNG 文件头")
+                         "缩略图列中不含明文 PNG 文件头")
         try reopened.recordUse(of: entry)
         try reopened.removeFavorite(entry.id)
         try reopened.delete(entry.id)
@@ -91,12 +97,9 @@ enum HistoryStoreTests {
     }
 
     static func corruption(_ directory: URL) throws {
-        let url = directory.appendingPathComponent("history.db")
-        let key = SymmetricKey(size: .bits256)
-        let store = try HistoryStore(url: url, key: key)
+        let (store, url, key) = try Tests.makeStore(in: directory)
         let keep = try store.save(.text(TestProject.source("HistoryViews")))
-        let rich = try Tests.richText()
-        let broken = try store.save(rich)
+        let rich = try Tests.richText(), broken = try store.save(rich)
         try store.addFavorite(keep.id)
         try store.addFavorite(broken.id)
         let db = try HistoryDatabase(url)
@@ -109,23 +112,20 @@ enum HistoryStoreTests {
         try db.exec("DROP TRIGGER deny_delete")
         try Tests.expect(try store.load().map(\.id) == [keep.id] && store.favorites.map(\.id) == [keep.id] && store.loadWarning != nil, "整行归档并提示")
         try Tests.expect(try Tests.number(db, "SELECT COUNT(*) FROM damaged_records") == 1 &&
-                       Tests.number(db, "SELECT COUNT(*) FROM (SELECT * FROM expected EXCEPT SELECT * FROM damaged_records)") == 0,
-                   "所有字段原值保留且只归档一次")
-        let replacement = try store.save(rich)
-        try store.addFavorite(replacement.id)
+                         Tests.number(db, "SELECT COUNT(*) FROM (SELECT * FROM expected EXCEPT SELECT * FROM damaged_records)") == 0,
+                         "所有字段原值保留且只归档一次")
+        try store.addFavorite(try store.save(rich).id)
         let reopened = try HistoryStore(url: url, key: key)
         try Tests.expect(try reopened.load().map(\.id) == [broken.id, keep.id] && reopened.favorites.map(\.id) == [keep.id, broken.id] &&
-                       reopened.loadWarning == nil, "重新收录曾损坏的同一内容")
+                         reopened.loadWarning == nil, "重新收录曾损坏的同一内容")
         try db.exec("UPDATE records SET text=substr(text,1,length(text)-1)")
         try Tests.rejects("所有记录均损坏") { _ = try reopened.load() }
         try Tests.expect(try Tests.number(db, "SELECT COUNT(*) FROM records") == 2 && Tests.number(db, "SELECT COUNT(*) FROM damaged_records") == 1,
-                   "全部失败保留原有记录和档案")
+                         "全部失败保留原有记录和档案")
     }
 
     static func fieldAuthentication(_ directory: URL) throws {
-        let url = directory.appendingPathComponent("history.db")
-        let key = SymmetricKey(size: .bits256)
-        let store = try HistoryStore(url: url, key: key)
+        let (store, url, key) = try Tests.makeStore(in: directory)
         let rich = try Tests.richText()
         guard case let .text(text, html?, rtf?) = rich else { throw AppError("富文本缺少格式。") }
         let first = try store.save(rich)
@@ -134,8 +134,7 @@ enum HistoryStoreTests {
         // 保留加密列供逐字节比对，观察去重是否只改日期与顺位。
         try db.exec("CREATE TEMP TABLE original AS SELECT id,text,html,rtf FROM records")
         _ = try store.save(rich)
-        try Tests.expect(try Tests.number(db, "SELECT COUNT(*) FROM (SELECT id,text,html,rtf FROM records EXCEPT SELECT * FROM original)") == 0,
-                   "重复收录不重新加密")
+        try Tests.expect(try Tests.number(db, "SELECT COUNT(*) FROM (SELECT id,text,html,rtf FROM records EXCEPT SELECT * FROM original)") == 0, "重复收录不重新加密")
         try db.write("UPDATE records SET html=(SELECT html FROM records WHERE id=?) WHERE id=?", [.text(second.id), .text(first.id)])
         try db.write("UPDATE records SET rtf=html WHERE id=?", [.text(second.id)])
         let reopened = try HistoryStore(url: url, key: key)
@@ -150,11 +149,9 @@ enum HistoryStoreTests {
     }
 
     static func legacyBackup(_ directory: URL) throws {
-        let url = directory.appendingPathComponent("history.db")
-        let backup = directory.appendingPathComponent("history.v1.db")
+        let url = directory.appendingPathComponent("history.db"), backup = directory.appendingPathComponent("history.v1.db")
         let key = SymmetricKey(size: .bits256)
-        let json = try JSONSerialization.data(withJSONObject: ["kind": "text", "text": try TestProject.source("App"), "width": 0, "height": 0],
-                                               options: [.sortedKeys])
+        let json = try JSONSerialization.data(withJSONObject: ["kind": "text", "text": try TestProject.source("App"), "width": 0, "height": 0], options: [.sortedKeys])
         guard let sealed = try AES.GCM.seal(json, using: key).combined else { throw AppError("无法生成旧格式记录。") }
         let id = SHA256.hash(data: json).map { String(format: "%02x", $0) }.joined()
         // 按冻结的旧版字段和加密方式写入真实 SQLite 文件。
@@ -169,8 +166,7 @@ enum HistoryStoreTests {
         let store = try HistoryStore(url: url, key: key)
         try Tests.expect(try store.load().isEmpty && store.favorites.isEmpty, "旧库留存后从空库开始")
         try Tests.expect(try Data(contentsOf: backup) == original, "可完整找回旧库")
-        let db = try HistoryDatabase(url)
-        try Tests.expect(try Tests.number(db, "PRAGMA user_version") == 4, "新库记录格式版本")
+        try Tests.expect(try Tests.number(HistoryDatabase(url), "PRAGMA user_version") == 4, "新库记录格式版本")
         let entry = try store.save(.text(TestProject.source("App")))
         let reopened = try HistoryStore(url: url, key: key)
         try Tests.expect(try reopened.load().map(\.id) == [entry.id] && Data(contentsOf: backup) == original, "再次启动只读取新库")

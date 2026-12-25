@@ -1,0 +1,20 @@
+name: ClipNest 检查
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CLIPNEST_TEST_MODE: headless
+      CLIPNEST_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: 运行源码检查、核心测试和后台原生测试
+        run: bash macOS/test.sh
+      - name: 构建并校验通用应用
+        run: bash macOS/build.sh

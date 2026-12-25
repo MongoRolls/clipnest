@@ -1,260 +1,99 @@
 import AppKit
 
-/// 侧栏导航项按钮：沿用 NSButton 点击与辅助功能语义，绘制圆角选中与悬停底纹。
-private final class SidebarItemButton: NSButton {
-    let pane: SettingsPane
-    private let iconView = NSImageView()
-    private let titleField = NSTextField(labelWithString: "")
-    private var hovered = false { didSet { needsDisplay = true } }
-    private var tracker: NSTrackingArea?
+private final class SidebarItemButton: SettingsHoverButton {
+    private static let regularFont = NSFont.systemFont(ofSize: 13, weight: .regular), selectedFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    let pane: SettingsPane, searchText: String
+    private let label: NSTextField
+    private let dot = SettingsLayerView { v, l in l.cornerRadius = 3.25; l.backgroundColor = v.cgColor(.systemOrange) }
+    var showsDot = false { didSet { setIfChanged(&dot.isHidden, !showsDot) } }
     var isSelected = false {
         didSet {
-            titleField.font = .systemFont(ofSize: 13, weight: isSelected ? .medium : .regular)
-            needsDisplay = true
+            guard isSelected != oldValue else { return }
+            label.font = isSelected ? Self.selectedFont : Self.regularFont; needsDisplay = true
         }
     }
-    var onSelect: ((SettingsPane) -> Void)?
 
-    init(pane: SettingsPane) {
-        self.pane = pane
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        isBordered = false
-        title = ""
-        setButtonType(.momentaryChange)
-        target = self
-        action = #selector(trigger)
-
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: nil)
-        iconView.symbolConfiguration = .init(pointSize: 14, weight: .regular)
-        iconView.contentTintColor = .controlAccentColor
-        iconView.setAccessibilityElement(false)
-
-        titleField.translatesAutoresizingMaskIntoConstraints = false
-        titleField.stringValue = pane.title
-        titleField.font = .systemFont(ofSize: 13, weight: .regular)
-        titleField.textColor = .labelColor
-        titleField.lineBreakMode = .byTruncatingTail
-
-        addSubview(iconView)
-        addSubview(titleField)
-        setAccessibilityLabel(pane.title)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 32),
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 20),
-            iconView.heightAnchor.constraint(equalToConstant: 20),
-            titleField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            titleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            titleField.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+    init(pane: SettingsPane, onSelect: @escaping (SettingsPane) -> Void) {
+        self.pane = pane; searchText = (pane.title + " " + pane.searchKeywords).lowercased()
+        label = NSTextField.makeLabel(pane.title, size: 13)
+        super.init(active: .activeAlways, onHover: { $0.needsDisplay = true }, onClick: { onSelect(pane) })
+        setButtonType(.momentaryChange); setAccessibilityLabel(pane.title)
+        let icon = NSImageView.symbol(pane.symbol, pointSize: 14, tint: .controlAccentColor)
+        dot.isHidden = true; fixSize(height: 32); icon.fixSize(width: 20, height: 20); dot.fixSize(width: 6.5, height: 6.5)
+        label.setPriority(compress: .defaultLow)
+        let row = NSStackView.make(.horizontal, spacing: 8, insets: .init(h: 10), views: [icon, label, NSStackView.spacer(), dot])
+        row.setCustomSpacing(6, after: label); embed(row)
     }
-
-    required init?(coder: NSCoder) { fatalError("不支持从归档创建侧栏按钮。") }
-
-    @objc private func trigger() { onSelect?(pane) }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracker { removeTrackingArea(tracker) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracker = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { hovered = true }
-    override func mouseExited(with event: NSEvent) { hovered = false }
+    required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill: NSColor?
-        if isSelected {
-            fill = usesDarkAppearance
-                ? NSColor.white.withAlphaComponent(0.12)
-                : NSColor.black.withAlphaComponent(0.075)
-        } else if hovered {
-            fill = usesDarkAppearance
-                ? NSColor.white.withAlphaComponent(0.055)
-                : NSColor.black.withAlphaComponent(0.038)
-        } else {
-            fill = nil
-        }
-        if let fill {
-            fill.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-        }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        guard isSelected || hovered else { return }
+        (isSelected ? tintAlpha(0.12, 0.075) : tintAlpha(0.055, 0.038)).setFill()
+        NSBezierPath(round: bounds, 8).fill()
     }
 }
 
-/// 设置窗口左侧分组导航栏，支持按中英文关键词即时过滤分页。
 @MainActor
 final class SettingsSidebarController: NSViewController, NSSearchFieldDelegate {
-    private let searchField = NSSearchField()
-    private let listStack = NSStackView()
-    private let emptyLabel = NSTextField(labelWithString: L("没有匹配的设置"))
-    private var itemButtons: [SettingsPane: SidebarItemButton] = [:]
-    private var sectionViews: [(header: NSView, panes: [SettingsPane])] = []
-    private var selected: SettingsPane
+    private let search = NSSearchField(), empty = NSTextField.makeLabel(L("没有匹配的设置"), size: 12, color: .secondaryLabelColor, alignment: .center)
+    private var sections: [(header: NSView, buttons: [SidebarItemButton])] = [], selected: SettingsPane
+    private var buttons: [SidebarItemButton] { sections.flatMap(\.buttons) }
     var onSelect: ((SettingsPane, Bool) -> Void)?
 
-    init(selected: SettingsPane) {
-        self.selected = selected
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) { fatalError("不支持从归档创建设置侧栏。") }
+    init(selected: SettingsPane) { self.selected = selected; super.init(nibName: nil, bundle: nil) }
+    required init?(coder: NSCoder) { fatalError() }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 214, height: 560))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 214, height: 560)), drag = DragAreaView(); drag.fixSize(height: 44)
+        (search.placeholderString, search.sendsSearchStringImmediately, search.delegate) = (L("搜索"), true, self)
+        search.setAccessibilityLabel(L("搜索设置"))
 
-        let dragArea = SettingsDragArea()
-        dragArea.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(dragArea)
+        let (scroll, doc) = SettingsPage.makeVerticalScroll()
+        scroll.setPriority(.vertical, hug: .defaultLow, compress: .defaultLow)
+        let list = NSStackView.make(.vertical, spacing: 2)
+        doc.embed(list, insets: .init(top: 2, left: 10, bottom: 12, right: 10))
 
-        searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.placeholderString = L("搜索")
-        searchField.sendsSearchStringImmediately = true
-        searchField.delegate = self
-        searchField.setAccessibilityLabel(L("搜索设置"))
-        root.addSubview(searchField)
-
-        let scroll = NSScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-
-        let document = SettingsFlippedView()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        listStack.orientation = .vertical
-        listStack.alignment = .leading
-        listStack.spacing = 2
-        listStack.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(listStack)
-        scroll.documentView = document
-        root.addSubview(scroll)
-
-        for (sectionIndex, section) in SettingsPane.sidebarSections.enumerated() {
-            let headerLabel = NSTextField(labelWithString: section.title)
-            headerLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-            headerLabel.textColor = .secondaryLabelColor
-            let headerContainer = NSView()
-            headerContainer.translatesAutoresizingMaskIntoConstraints = false
-            headerLabel.translatesAutoresizingMaskIntoConstraints = false
-            headerContainer.addSubview(headerLabel)
-            NSLayoutConstraint.activate([
-                headerLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 18),
-                headerLabel.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -10),
-                headerLabel.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: sectionIndex == 0 ? 4 : 14),
-                headerLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -4)
-            ])
-            listStack.addArrangedSubview(headerContainer)
-            headerContainer.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
-
-            for pane in section.panes {
-                let button = SidebarItemButton(pane: pane)
-                button.isSelected = pane == selected
-                button.onSelect = { [weak self] chosen in self?.onSelect?(chosen, true) }
-                let rowWrapper = NSView()
-                rowWrapper.translatesAutoresizingMaskIntoConstraints = false
-                rowWrapper.addSubview(button)
-                NSLayoutConstraint.activate([
-                    button.leadingAnchor.constraint(equalTo: rowWrapper.leadingAnchor, constant: 10),
-                    button.trailingAnchor.constraint(equalTo: rowWrapper.trailingAnchor, constant: -10),
-                    button.topAnchor.constraint(equalTo: rowWrapper.topAnchor),
-                    button.bottomAnchor.constraint(equalTo: rowWrapper.bottomAnchor)
-                ])
-                listStack.addArrangedSubview(rowWrapper)
-                rowWrapper.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
-                itemButtons[pane] = button
+        for (i, section) in SettingsPane.sidebarSections.enumerated() {
+            let header = NSTextField.makeLabel(section.title, size: 11, weight: .semibold, color: .secondaryLabelColor)
+                .wrapped(insets: .init(top: i == 0 ? 4 : 14, left: 8, bottom: 4, right: 0))
+            list.addFullWidth(header)
+            let group = section.panes.map { pane -> SidebarItemButton in
+                let b = SidebarItemButton(pane: pane) { [weak self] in self?.onSelect?($0, true) }
+                b.isSelected = pane == selected; list.addFullWidth(b); return b
             }
-            sectionViews.append((headerContainer, section.panes))
+            sections.append((header, group))
         }
 
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.font = .systemFont(ofSize: 12)
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
-        emptyLabel.isHidden = true
-        root.addSubview(emptyLabel)
-
-        NSLayoutConstraint.activate([
-            dragArea.topAnchor.constraint(equalTo: root.topAnchor),
-            dragArea.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            dragArea.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            dragArea.heightAnchor.constraint(equalToConstant: 44),
-            searchField.topAnchor.constraint(equalTo: dragArea.bottomAnchor),
-            searchField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            searchField.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 10),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            listStack.topAnchor.constraint(equalTo: document.topAnchor, constant: 2),
-            listStack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            listStack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
-            listStack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -12),
-            emptyLabel.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 24),
-            emptyLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            emptyLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16)
-        ])
+        let searchBox = search.wrapped(insets: .init(top: 0, left: 12, bottom: 10, right: 12))
+        searchBox.setPriority(.vertical, hug: .required)
+        NSStackView.fillColumn(in: root, [drag, searchBox, scroll])
+        empty.isHidden = true; root.add(empty); empty.pinX(to: root, inset: 16)
+        empty.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 24).isActive = true
         view = root
     }
 
-    func setSelected(_ pane: SettingsPane) {
-        selected = pane
-        for (item, button) in itemButtons {
-            button.isSelected = item == pane
-        }
-    }
-
+    func setSelected(_ pane: SettingsPane) { selected = pane; buttons.forEach { $0.isSelected = $0.pane == pane } }
+    func setAttentionDot(for pane: SettingsPane, visible: Bool) { buttons.first { $0.pane == pane }?.showsDot = visible }
     /// 历史导航切回被当前搜索词隐藏的分页时，清空过滤以保持侧栏状态一致。
     func ensureVisible(_ pane: SettingsPane) {
-        guard itemButtons[pane]?.superview?.isHidden == true else { return }
-        searchField.stringValue = ""
-        applyFilter(autoSelect: false)
+        guard buttons.first(where: { $0.pane == pane })?.isHidden == true else { return }
+        search.stringValue = ""; applyFilter(autoSelect: false)
     }
-
-    func controlTextDidChange(_ obj: Notification) {
-        applyFilter(autoSelect: true)
-    }
+    func controlTextDidChange(_ obj: Notification) { applyFilter(autoSelect: true) }
 
     private func applyFilter(autoSelect: Bool) {
-        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        var firstVisible: SettingsPane?
-        var selectedVisible = false
-        for section in sectionViews {
-            var sectionHasVisible = false
-            for pane in section.panes {
-                let haystack = (pane.title + " " + pane.searchKeywords).lowercased()
-                let matched = terms.isEmpty || terms.allSatisfy { haystack.contains($0) }
-                itemButtons[pane]?.superview?.isHidden = !matched
-                if matched {
-                    sectionHasVisible = true
-                    if firstVisible == nil { firstVisible = pane }
-                    if pane == selected { selectedVisible = true }
-                }
+        let terms = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        var first: SettingsPane?, selectedVisible = false
+        for section in sections {
+            var hasVisible = false
+            for b in section.buttons {
+                let matched = terms.isEmpty || terms.allSatisfy(b.searchText.contains)
+                setIfChanged(&b.isHidden, !matched)
+                if matched { hasVisible = true; first = first ?? b.pane; selectedVisible = selectedVisible || b.pane == selected }
             }
-            section.header.isHidden = !sectionHasVisible
+            setIfChanged(&section.header.isHidden, !hasVisible)
         }
-        emptyLabel.isHidden = firstVisible != nil
-        if autoSelect, !selectedVisible, let firstVisible {
-            onSelect?(firstVisible, false)
-        }
+        setIfChanged(&empty.isHidden, first != nil)
+        if autoSelect, !selectedVisible, let first { onSelect?(first, false) }
     }
 }

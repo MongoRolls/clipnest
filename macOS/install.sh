@@ -17,7 +17,7 @@ identifier=$(plutil -extract CFBundleIdentifier raw macOS/Info.plist)
 # 按证书指纹选择签名身份，避免同名的新旧证书影响钥匙串和系统权限。
 requirement=''
 if [[ -e "$installed" || -L "$installed" ]]; then
-    if [[ -L "$installed" || $(plutil -extract CFBundleIdentifier raw "$installed/Contents/Info.plist") != "$identifier" ]]; then
+    if [[ -L "$installed" ]] || [[ $(plutil -extract CFBundleIdentifier raw "$installed/Contents/Info.plist" 2>/dev/null || true) != "$identifier" ]]; then
         echo "安装位置已有其他应用或符号链接：$installed" >&2
         exit 1
     fi
@@ -34,7 +34,8 @@ if [[ -e "$installed" || -L "$installed" ]]; then
     fi
 fi
 
-bash macOS/build.sh
+# 本机安装无需产出通用 ZIP，跳过压缩加快替换速度。
+CLIPNEST_SKIP_ZIP=1 bash macOS/build.sh
 ditto "$built" "$candidate"
 if [[ -n "$requirement" ]]; then
     codesign --verify --strict --all-architectures -R "=$requirement" "$candidate"
@@ -50,7 +51,7 @@ function run([identifier, path, action]) {
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(identifier)
     for (let i = 0; i < apps.count; i++) {
         const app = apps.objectAtIndex(i)
-        if (ObjC.unwrap(app.bundleURL.path) !== path || app.terminated) continue
+        if (!app.bundleURL || ObjC.unwrap(app.bundleURL.path) !== path || app.terminated) continue
         if (action === 'quit' && !app.terminate && !app.terminated)
             throw Error('ClipNest 拒绝了正常退出请求')
         return app.finishedLaunching ? 'ready' : 'starting'
@@ -89,7 +90,13 @@ restore_on_failure() {
             mv "$installed" "$session/failed.app" || exit "$result"
         fi
         if (( old_saved )); then mv "$previous" "$installed" || exit "$result"; fi
-        if [[ "$was_running" != stopped && -d "$installed" ]]; then open -g "$installed"; fi
+        if (( old_saved )) && [[ "$was_running" != stopped ]]; then
+            if [[ $(plutil -extract ClipNestSupportsBackgroundLaunch raw "$installed/Contents/Info.plist" 2>/dev/null) == true ]]; then
+                open -g "$installed" --args --background
+            else
+                echo "已恢复旧版 ClipNest。该版本需要手动启动，以免打开历史面板打断当前工作。" >&2
+            fi
+        fi
     fi
     exit "$result"
 }
@@ -103,7 +110,7 @@ if [[ -d "$installed" ]]; then
 fi
 install_started=1
 mv "$candidate" "$installed"
-open -g "$installed"
+open -g "$installed" --args --background
 wait_for_state ready
 trap - EXIT INT TERM
 echo "已启动：$installed"

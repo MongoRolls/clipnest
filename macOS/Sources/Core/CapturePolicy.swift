@@ -1,6 +1,5 @@
 import Foundation
 
-/// 管理剪贴板收录的暂停状态、忽略应用、版本跳过与来源归属，不直接访问系统剪贴板。
 package struct CapturePolicy {
     package struct Decision: Equatable {
         package let skip: Bool
@@ -8,49 +7,31 @@ package struct CapturePolicy {
     }
 
     private let ownBundleID: String?
-    package private(set) var paused = false
-    package private(set) var ignoredBundleIDs = Set<String>()
-    private var skipThrough: Int?
-    private var frontmostBundleID: String?
-    private var observedSource: (sequence: Int, bundleID: String?)?
+    package private(set) var paused = false, ignoredBundleIDs = Set<String>()
+    private var skipThrough: Int?, frontmost: String?, observed: (seq: Int, bundleID: String?)?
 
-    package init(ownBundleID: String? = nil) {
-        self.ownBundleID = ownBundleID
-    }
+    package init(ownBundleID: String? = nil) { self.ownBundleID = ownBundleID }
+    package mutating func updateFrontmost(_ bundleID: String?) { frontmost = bundleID }
+    package mutating func skip(_ seq: Int) { skipThrough = max(skipThrough ?? seq, seq) }
 
-    package mutating func updateFrontmost(_ bundleID: String?) {
-        frontmostBundleID = bundleID
-    }
-
-    package mutating func updatePolicy(paused: Bool, ignoredBundleIDs: Set<String>,
-                                       frontmostBundleID: String? = nil, sequence: Int) {
-        if let frontmostBundleID { self.frontmostBundleID = frontmostBundleID }
-        let activeBundle = self.frontmostBundleID
-        // 恢复时也标记当前版本，避免补录两次轮询之间最后复制的内容。
-        if self.paused || paused || activeBundle.map({ self.ignoredBundleIDs.contains($0) || ignoredBundleIDs.contains($0) }) == true {
-            skipThrough = max(skipThrough ?? sequence, sequence)
+    package mutating func updatePolicy(paused: Bool, ignoredBundleIDs: Set<String>, frontmostBundleID: String? = nil, sequence: Int) {
+        if let frontmostBundleID { frontmost = frontmostBundleID }
+        // 恢复时同样标记当前版本，避免补录暂停期间复制的内容。
+        if self.paused || paused || frontmost.map({ self.ignoredBundleIDs.contains($0) || ignoredBundleIDs.contains($0) }) == true {
+            skip(sequence)
         }
-        self.paused = paused
-        self.ignoredBundleIDs = ignoredBundleIDs
+        (self.paused, self.ignoredBundleIDs) = (paused, ignoredBundleIDs)
     }
 
     package mutating func observeSource(_ bundleID: String?, sequence: Int) {
-        if let bundleID { frontmostBundleID = bundleID }
-        if observedSource?.sequence != sequence {
-            // 第一次看到这一版剪贴板时记下前台应用，后台读取时用户可能已切换窗口。
-            observedSource = (sequence, bundleID)
-        }
-        if paused || bundleID.map(ignoredBundleIDs.contains) == true {
-            skipThrough = max(skipThrough ?? sequence, sequence)
-        }
+        if let bundleID { frontmost = bundleID }
+        if observed?.seq != sequence { observed = (sequence, bundleID) }
+        if paused || bundleID.map(ignoredBundleIDs.contains) == true { skip(sequence) }
     }
 
     package mutating func decision(for sequence: Int) -> Decision {
-        if paused || frontmostBundleID.map(ignoredBundleIDs.contains) == true {
-            skipThrough = max(skipThrough ?? sequence, sequence)
-        }
-        let source = observedSource?.sequence == sequence ? observedSource?.bundleID : frontmostBundleID
-        return Decision(skip: skipThrough.map { sequence <= $0 } ?? false,
-                        sourceApp: source == ownBundleID ? nil : source)
+        if paused || frontmost.map(ignoredBundleIDs.contains) == true { skip(sequence) }
+        let src = observed?.seq == sequence ? observed?.bundleID : frontmost
+        return Decision(skip: skipThrough.map { sequence <= $0 } ?? false, sourceApp: src == ownBundleID ? nil : src)
     }
 }

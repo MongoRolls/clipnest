@@ -2,23 +2,27 @@ import XCTest
 @testable import ClipNestCore
 
 final class OCRSchedulerTests: XCTestCase {
+    private func start(_ actions: [OCRScheduler.Action], file: StaticString = #filePath, line: UInt = #line) throws -> OCRScheduler.Job {
+        let job: OCRScheduler.Job? = if case .start(let item) = actions.first { item } else { nil }
+        return try XCTUnwrap(job, file: file, line: line)
+    }
+
     func testManualJoiningBackgroundSurvivesDisable() throws {
         var scheduler = OCRScheduler()
-        let begin = scheduler.receive(.candidates(["first", "second"]))
-        guard case .start(let job) = begin.first else { return XCTFail("未开始后台识别") }
+        let job = try start(scheduler.receive(.candidates(["first", "second"])))
         XCTAssertFalse(job.manual)
-        XCTAssertEqual(scheduler.receive(.manual(job.id)), [])
-        XCTAssertEqual(scheduler.receive(.manual(job.id)), [])
-        XCTAssertEqual(scheduler.receive(.automatic(false)), [])
+        for event: OCRScheduler.Event in [.manual(job.id), .manual(job.id), .automatic(false)] {
+            XCTAssertEqual(scheduler.receive(event), [])
+        }
         XCTAssertEqual(scheduler.receive(.finished(job, failed: false)), [.deliver(job.id)])
     }
 
     func testNextJobCanBeCancelledByPreviousCallback() throws {
         var scheduler = OCRScheduler()
-        guard case .start(let first) = scheduler.receive(.manual("manual")).first else { return XCTFail("缺少手动任务") }
+        let first = try start(scheduler.receive(.manual("manual")))
         XCTAssertEqual(scheduler.receive(.candidates(["background"])), [])
         let actions = scheduler.receive(.finished(first, failed: false))
-        guard case .start(let next) = actions.first else { return XCTFail("调用用户回调前应安装下一个任务") }
+        let next = try start(actions)
         XCTAssertEqual(actions, [.start(next), .deliver(first.id)])
         XCTAssertEqual(next.id, "background")
         XCTAssertEqual(scheduler.receive(.automatic(false)), [.cancelActive])
@@ -27,31 +31,46 @@ final class OCRSchedulerTests: XCTestCase {
 
     func testPreemptionFailureRetryAndStop() throws {
         var scheduler = OCRScheduler()
-        guard case .start(let background) = scheduler.receive(.candidates(["background"])).first else { return XCTFail("缺少后台任务") }
+        let background = try start(scheduler.receive(.candidates(["background"])))
         XCTAssertEqual(scheduler.receive(.manual("manual")), [.cancelActive])
-        guard case .start(let manual) = scheduler.receive(.finished(background, failed: true)).first else { return XCTFail("缺少下一次手动任务") }
+        let manual = try start(scheduler.receive(.finished(background, failed: true)))
         XCTAssertTrue(manual.manual)
-        guard case .start(let retry) = scheduler.receive(.finished(manual, failed: false)).first else { return XCTFail("被打断的后台图片应继续识别") }
+        let retry = try start(scheduler.receive(.finished(manual, failed: false)))
         XCTAssertEqual(retry.id, background.id)
         XCTAssertEqual(scheduler.receive(.finished(retry, failed: true)), [.deliver(retry.id)])
         XCTAssertEqual(scheduler.receive(.candidates([retry.id])), [])
-        guard case .start(let explicit) = scheduler.receive(.manual(retry.id)).first else { return XCTFail("手动可以重试") }
+        let explicit = try start(scheduler.receive(.manual(retry.id)))
         XCTAssertEqual(scheduler.receive(.stop), [.cancelActive, .cancelWaiting])
-        XCTAssertEqual(scheduler.receive(.finished(explicit, failed: false)), [])
-        XCTAssertEqual(scheduler.receive(.wake), [])
-        XCTAssertEqual(scheduler.receive(.candidates(["later"])), [])
+        for event: OCRScheduler.Event in [.finished(explicit, failed: false), .wake, .candidates(["later"])] {
+            XCTAssertEqual(scheduler.receive(event), [])
+        }
     }
 
-    func testWakeRetriesOnlyUnfinishedWork() {
+    func testWakeRetriesOnlyUnfinishedWork() throws {
         var scheduler = OCRScheduler()
-        guard case .start(let first) = scheduler.receive(.candidates(["image"])).first else { return XCTFail("缺少初始任务") }
+        let first = try start(scheduler.receive(.candidates(["image"])))
         XCTAssertEqual(scheduler.receive(.sleep), [.cancelActive, .cancelWaiting])
-        XCTAssertEqual(scheduler.receive(.finished(first, failed: true)), [])
-        XCTAssertEqual(scheduler.receive(.candidates(["image"])), [])
-        guard case .start(let resumed) = scheduler.receive(.wake).first else { return XCTFail("唤醒后应恢复索引") }
+        for event: OCRScheduler.Event in [.finished(first, failed: true), .candidates(["image"])] {
+            XCTAssertEqual(scheduler.receive(event), [])
+        }
+        let resumed = try start(scheduler.receive(.wake))
         XCTAssertEqual(resumed.id, first.id)
         XCTAssertNotEqual(resumed, first)
         XCTAssertEqual(scheduler.receive(.finished(first, failed: true)), [])
         XCTAssertEqual(scheduler.receive(.finished(resumed, failed: false)), [.deliver(resumed.id)])
+    }
+
+    func testFailuresPrunedWhenEvictedFromCandidates() throws {
+        var scheduler = OCRScheduler()
+        let jobA = try start(scheduler.receive(.candidates(["a", "b"])))
+        XCTAssertEqual(jobA.id, "a")
+        let jobB = try start(scheduler.receive(.finished(jobA, failed: true)))
+        XCTAssertEqual(jobB.id, "b")
+        XCTAssertEqual(scheduler.receive(.finished(jobB, failed: false)), [.deliver("b")])
+        // 仍在候选列表中的失败 ID 继续跳过；移出候选列表后自动从 failures 清除。
+        XCTAssertEqual(scheduler.receive(.candidates(["a"])), [])
+        let jobC = try start(scheduler.receive(.candidates(["c"])))
+        XCTAssertEqual(scheduler.receive(.finished(jobC, failed: false)), [.deliver("c")])
+        XCTAssertEqual(try start(scheduler.receive(.candidates(["a"]))).id, "a")
     }
 }

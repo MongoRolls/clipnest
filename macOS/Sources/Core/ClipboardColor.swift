@@ -1,88 +1,92 @@
 import Foundation
 
 package struct ClipboardColor: Equatable {
-    package let red: CGFloat
-    package let green: CGFloat
-    package let blue: CGFloat
-    package let alpha: CGFloat
+    package let red, green, blue, alpha: CGFloat
 
-    static func parse(_ content: Content) -> Self? {
-        // 只识别独立色值，避免扫描长文或从一段代码里挑选颜色。
+    package static func parse(_ content: Content) -> Self? {
+        // 先在原串切片上零分配去空白并校验首尾字节，快速拒绝绝大多数非色值文本。
         guard case let .text(text) = content, text.utf8.prefix(1025).count <= 1024 else { return nil }
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value.hasPrefix("#") { return hex(value.dropFirst()) }
-        return functional(value)
+        let s = trim(text[...])
+        guard let first = s.utf8.first else { return nil }
+        if first == 35 { return hex(s.dropFirst()) }
+        guard s.utf8.last == 41, first == 114 || first == 82 || first == 104 || first == 72 else { return nil }
+        return functional(s)
     }
 
     private static func hex(_ digits: Substring) -> Self? {
-        let count = digits.utf8.count
-        guard [3, 4, 6, 8].contains(count),
-              digits.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
-        var full = count <= 4 ? digits.map { String(repeating: String($0), count: 2) }.joined() : String(digits)
-        if full.count == 6 { full += "ff" }
-        guard let value = UInt32(full, radix: 16) else { return nil }
-        func channel(at shift: Int) -> CGFloat { CGFloat((value >> shift) & 255) / 255 }
-        return Self(red: channel(at: 24), green: channel(at: 16), blue: channel(at: 8), alpha: channel(at: 0))
+        let n = digits.utf8.count
+        guard n == 3 || n == 4 || n == 6 || n == 8 else { return nil }
+        var bits: UInt32 = 0
+        for b in digits.utf8 {
+            let v: UInt32
+            switch b {
+            case 48...57: v = UInt32(b - 48)
+            case 97...102: v = UInt32(b - 87)
+            case 65...70: v = UInt32(b - 55)
+            default: return nil
+            }
+            bits = (bits << 4) | v
+        }
+        if n == 3 { bits = (bits << 4) | 0xF } else if n == 6 { bits = (bits << 8) | 0xFF }
+        let short = n <= 4, step: UInt32 = short ? 4 : 8
+        func ch(_ i: UInt32) -> CGFloat { CGFloat(short ? ((bits >> (i * step)) & 0xF) * 17 : (bits >> (i * step)) & 0xFF) / 255 }
+        return Self(red: ch(3), green: ch(2), blue: ch(1), alpha: ch(0))
     }
 
-    private static func functional(_ value: String) -> Self? {
-        guard let open = value.firstIndex(of: "("), value.last == ")" else { return nil }
-        let name = value[..<open]
-        guard ["rgb", "rgba", "hsl", "hsla"].contains(name) else { return nil }
+    private static func functional(_ value: Substring) -> Self? {
+        guard let open = value.firstIndex(of: "(") else { return nil }
+        let name = value[..<open].lowercased(), isRGB = name == "rgb" || name == "rgba"
+        guard isRGB || name == "hsl" || name == "hsla" else { return nil }
         let body = value[value.index(after: open)..<value.index(before: value.endIndex)]
-        let channels: [Substring]
-        let alphaText: Substring
-        if body.contains(",") {
+        let ch: [Substring], alphaText: Substring
+        if body.utf8.contains(44) {
             let parts = body.split(separator: ",", omittingEmptySubsequences: false).map(trim)
             guard parts.count == 3 || parts.count == 4 else { return nil }
-            channels = Array(parts.prefix(3))
-            alphaText = parts.count == 4 ? parts[3] : "1"
+            (ch, alphaText) = (Array(parts.prefix(3)), parts.count == 4 ? parts[3] : "1")
         } else {
             let parts = body.split(separator: "/", omittingEmptySubsequences: false)
             guard parts.count == 1 || parts.count == 2 else { return nil }
-            channels = parts[0].split(whereSeparator: \.isWhitespace)
-            alphaText = parts.count == 2 ? trim(parts[1]) : "1"
+            (ch, alphaText) = (parts[0].split(whereSeparator: \.isWhitespace), parts.count == 2 ? trim(parts[1]) : "1")
         }
-        guard channels.count == 3, let alpha = fraction(alphaText, maximum: 1) else { return nil }
-        if name.hasPrefix("rgb") {
-            guard let red = fraction(channels[0], maximum: 255), let green = fraction(channels[1], maximum: 255),
-                  let blue = fraction(channels[2], maximum: 255) else { return nil }
-            return Self(red: red, green: green, blue: blue, alpha: alpha)
+        guard ch.count == 3, let alpha = fraction(alphaText, maxVal: 1) else { return nil }
+        if isRGB {
+            guard let r = fraction(ch[0], maxVal: 255), let g = fraction(ch[1], maxVal: 255), let b = fraction(ch[2], maxVal: 255) else { return nil }
+            return Self(red: r, green: g, blue: b, alpha: alpha)
         }
-        guard let hue = degrees(channels[0]), channels[1].hasSuffix("%"), channels[2].hasSuffix("%"),
-              let saturation = fraction(channels[1], maximum: 100), let lightness = fraction(channels[2], maximum: 100)
-        else { return nil }
-        let amplitude = saturation * min(lightness, 1 - lightness)
-        func component(_ offset: CGFloat) -> CGFloat {
+        guard let hue = degrees(ch[0]), ch[1].utf8.last == 37, ch[2].utf8.last == 37,
+              let sat = fraction(ch[1], maxVal: 100), let light = fraction(ch[2], maxVal: 100) else { return nil }
+        let amp = sat * min(light, 1 - light)
+        func comp(_ offset: CGFloat) -> CGFloat {
             let k = (offset + hue / 30).truncatingRemainder(dividingBy: 12)
-            return lightness - amplitude * max(-1, min(k - 3, 9 - k, 1))
+            return light - amp * max(-1, min(k - 3, 9 - k, 1))
         }
-        return Self(red: component(0), green: component(8), blue: component(4), alpha: alpha)
+        return Self(red: comp(0), green: comp(8), blue: comp(4), alpha: alpha)
     }
 
     private static func trim(_ value: Substring) -> Substring {
-        Substring(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        var s = value.drop(while: \.isWhitespace)
+        while let last = s.last, last.isWhitespace { s = s.dropLast() }
+        return s
     }
 
     private static func number(_ value: Substring) -> Double? {
-        // Double 也接受十六进制浮点数，颜色分量只接受十进制。
-        guard value.utf8.allSatisfy({ (48...57).contains($0) || [43, 45, 46, 101].contains($0) }),
-              let result = Double(value), result.isFinite else { return nil }
-        return result
+        guard value.utf8.allSatisfy({ (48...57).contains($0) || $0 == 43 || $0 == 45 || $0 == 46 || $0 == 101 || $0 == 69 }),
+              let v = Double(value), v.isFinite else { return nil }
+        return v
     }
 
-    private static func fraction(_ value: Substring, maximum: Double) -> CGFloat? {
-        let percent = value.hasSuffix("%")
-        guard let amount = number(percent ? value.dropLast() : value) else { return nil }
-        return CGFloat(max(0, min(1, amount / (percent ? 100 : maximum))))
+    private static func fraction(_ value: Substring, maxVal: Double) -> CGFloat? {
+        let pct = value.utf8.last == 37
+        guard let v = number(pct ? value.dropLast() : value) else { return nil }
+        return CGFloat(max(0, min(1, v / (pct ? 100 : maxVal))))
     }
 
     private static func degrees(_ value: Substring) -> CGFloat? {
-        for (suffix, turn) in [("turn", 1.0), ("grad", 400.0), ("rad", 2 * Double.pi), ("deg", 360.0), ("", 360.0)]
-            where value.hasSuffix(suffix) {
-            guard let amount = number(value.dropLast(suffix.count)) else { return nil }
-            let angle = amount.truncatingRemainder(dividingBy: turn) / turn * 360
-            return CGFloat(angle < 0 ? angle + 360 : angle)
+        let lower = value.lowercased()
+        for (suffix, turn) in [("turn", 1.0), ("grad", 400.0), ("rad", 2 * Double.pi), ("deg", 360.0), ("", 360.0)] where lower.hasSuffix(suffix) {
+            guard let v = number(lower.dropLast(suffix.count)) else { return nil }
+            let deg = v.truncatingRemainder(dividingBy: turn) / turn * 360
+            return CGFloat(deg < 0 ? deg + 360 : deg)
         }
         return nil
     }

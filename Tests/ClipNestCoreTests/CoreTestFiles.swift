@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+@testable import ClipNestCore
 
 enum CoreTestFiles {
     static let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -10,5 +12,10 @@ enum CoreTestFiles {
         let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appendingPathComponent("history.db")
+    }
+    static func store(limit: Int = Limits.defaultHistory) throws -> (store: HistoryStore, url: URL, key: SymmetricKey) {
+        let url = try database()
+        let key = SymmetricKey(size: .bits256)
+        return (try HistoryStore(url: url, key: key, historyLimit: limit), url, key)
     }
 }

@@ -3,23 +3,20 @@ import CryptoKit
 
 extension PanelTests {
     static func imageText(in directory: URL) throws {
-        let board = NSPasteboard(name: .init("com.clipnest.ocr-panel.\(UUID().uuidString)"))
+        let board = Tests.board()
         defer { board.releaseGlobally() }
-        let suite = "com.clipnest.ocr-panel.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suite) else { throw AppError("无法创建图片文字测试偏好。") }
-        defer { defaults.removePersistentDomain(forName: suite); L10n.select(.system) }
+        let (defaults, suite) = try Tests.makeDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            L10n.select(.system)
+        }
         let preferences = AppSettings(defaults: defaults)
         preferences.language = .simplifiedChinese
         try preferences.setKeyboard(KeyboardSettings(confirm: .commandEnter))
 
-        let previousApp = NSWorkspace.shared.frontmostApplication
-        defer {
-            if NSApp.isActive, previousApp?.processIdentifier != getpid() { previousApp?.activate(options: []) }
-        }
-        Driver.launch()
-        try Driver.activate(after: previousApp)
-        let url = directory.appendingPathComponent("history.db"), key = SymmetricKey(size: .bits256)
-        let db = try HistoryStore(url: url, key: key)
+        let previousApp = try Driver.beginForeground()
+        defer { Driver.endForeground(previousApp) }
+        let (db, url, key) = try Tests.makeStore(in: directory)
         let delegate = AppDelegate(clipboard: ClipboardAccess(board), directory: directory, defaults: defaults,
                                    languageResources: TestProject.resources)
         defer { delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
@@ -28,28 +25,26 @@ extension PanelTests {
         let window = driver.window, content = driver.content, table = driver.table
         defer { window.orderOut(nil) }
         let events = PreviewEvents()
-        let screenshot = try ImageOCRTests.picture("ClipNest Documents")
-        let screenshotID = HistoryStore.fingerprint(screenshot)
+        let screenshot = try ImageOCRTests.picture("ClipNest Documents"), screenshotID = HistoryStore.fingerprint(screenshot)
         try ClipboardAccess(board).write(screenshot)
         try driver.openForSearch()
         try driver.query("type:image Documents")
         try wait(for: "后台识别后通过图中文字找到图片", timeout: 30) {
             table.isEnabled && table.numberOfRows == 1 && table.rowIDAtRow?(0) == .entry(screenshotID)
         }
-        try Tests.expect(abs(window.frame.height - HistoryLayout.minimumHeight) < 0.5,
-                         "仅一张搜索结果时面板以单行底栏的最小高度展示")
+        try Tests.expect(abs(window.frame.height - HistoryLayout.minimumHeight) < 0.5, "仅一张搜索结果时面板以单行底栏的最小高度展示")
         guard let indexed = try db.load().first(where: { $0.id == screenshotID }), let recognized = indexed.ocrText,
               let imageMenu = table.menu(for: try driver.pointerEvent(.rightMouseDown, row: 0)),
               let extractImageText = imageMenu.item(withTitle: "提取图中文字") else { throw AppError("未找到索引或图片文字菜单。") }
         imageMenu.delegate?.menuNeedsUpdate?(imageMenu)
         try Tests.expect(recognized.localizedCaseInsensitiveContains("documents") && !extractImageText.isHidden &&
-                         imageMenu.item(withTitle: "复制为纯文本")?.isHidden == true, "图片菜单只提供适用的文字提取操作")
+                         imageMenu.item(withTitle: "按纯文本粘贴吧")?.isHidden == true, "图片菜单只提供适用的文字提取操作")
         try driver.press(34, "i", flags: .command)
         try wait(for: "已索引图片的预览") { events.popover?.isShown == true }
-        guard let popover = events.popover, let preview = popover.contentViewController?.view,
-              let showText = find(NSButton.self, in: preview, matching: { $0.title == "查看文字" }) else {
+        guard let popover = events.popover, let preview = popover.contentViewController?.view else {
             throw AppError("未找到已识别图片的查看文字按钮。")
         }
+        let showText = try require(NSButton.self, in: preview, "未找到已识别图片的查看文字按钮。") { $0.title == "查看文字" }
         let originalHeight = popover.contentSize.height
         showText.performClick(nil)
         try wait(for: "展开可选择的图片文字") {
@@ -65,28 +60,20 @@ extension PanelTests {
         try wait(for: "右键提取图中文字并关闭面板") {
             !window.isVisible && board.changeCount != copiedVersion && board.string(forType: .string) == recognized
         }
-        try Tests.expect(try db.load().first(where: { $0.id == screenshotID })?.date == indexed.date,
-                         "提取图中文字保留原图的使用时间")
+        try Tests.expect(try db.load().first(where: { $0.id == screenshotID })?.date == indexed.date, "提取图中文字保留原图的使用时间")
         print("PASS 后台图文搜索、预览查看及复制、右键提取图中文字保留原图")
 
-        let menuIndex = delegate.statusMenu.indexOfItem(withTitle: "设置…")
-        try Tests.expect(menuIndex >= 0, "可从菜单栏进入历史设置")
-        delegate.statusMenu.performActionForItem(at: menuIndex)
-        try wait(for: "历史设置窗口获得焦点") { NSApp.keyWindow?.title == "ClipNest 设置" && !window.isVisible }
-        guard let settingsWindow = NSApp.keyWindow, let settingsController = settingsWindow.windowController as? SettingsWindowController
-        else { throw AppError("无法取得设置窗口。") }
+        let (settingsWindow, settingsController) = try openSettings(from: delegate, hiding: window)
         defer { settingsWindow.close() }
         settingsController.selectPane(.history)
-        guard let historyPage = settingsController.currentPageView,
-              let autoOCR = find(NSSwitch.self, in: historyPage, matching: { $0.accessibilityLabel() == "搜索图片中的文字" })
-        else { throw AppError("未找到自动识别开关。") }
+        guard let historyPage = settingsController.currentPageView else { throw AppError("未找到自动识别开关。") }
+        let autoOCR = try require(NSSwitch.self, in: historyPage, "未找到自动识别开关。") { $0.accessibilityLabel() == "搜索图片中的文字" }
         try Tests.expect(autoOCR.state == .on, "新安装默认开启自动识别")
         autoOCR.performClick(nil)
         try Tests.expect(!preferences.imageOCR, "可在历史设置中关闭后台识别")
         settingsWindow.orderOut(nil)
 
-        let manual = try ImageOCRTests.picture("Orchard Receipt")
-        let manualID = HistoryStore.fingerprint(manual)
+        let manual = try ImageOCRTests.picture("Orchard Receipt"), manualID = HistoryStore.fingerprint(manual)
         try ClipboardAccess(board).write(manual)
         try driver.openForSearch()
         try wait(for: "关闭自动识别后仍收录截图") { table.rowIDAtRow?(0) == .entry(manualID) }
@@ -106,8 +93,7 @@ extension PanelTests {
         try wait(for: "Shift 加自定义确认键复制缓存文字") {
             !window.isVisible && board.string(forType: .string)?.localizedCaseInsensitiveContains("Orchard") == true
         }
-        let blankPicture = try ImageOCRTests.picture("")
-        let blankPictureID = HistoryStore.fingerprint(blankPicture)
+        let blankPicture = try ImageOCRTests.picture(""), blankPictureID = HistoryStore.fingerprint(blankPicture)
         try ClipboardAccess(board).write(blankPicture)
         try driver.openForSearch()
         try wait(for: "空白图像可选") { table.rowIDAtRow?(0) == .entry(blankPictureID) }
@@ -115,10 +101,9 @@ extension PanelTests {
         let blankVersion = board.changeCount
         try driver.press(34, "i", flags: .command)
         try wait(for: "未索引图片的预览") { events.popover?.isShown == true }
-        guard let blankPreview = events.popover?.contentViewController?.view,
-              let extract = find(NSButton.self, in: blankPreview, matching: { $0.title == "提取文字" })
-        else { throw AppError("未找到手动提取入口。") }
-        _ = extract.sendAction(extract.action, to: extract.target)
+        guard let blankPreview = events.popover?.contentViewController?.view else { throw AppError("未找到手动提取入口。") }
+        let extract = try require(NSButton.self, in: blankPreview, "未找到手动提取入口。") { $0.title == "提取文字" }
+        trigger(extract)
         try Tests.expect(!extract.isEnabled && extract.title == "正在识别…", "识别期间禁用提取按钮")
         try driver.press(53, "\u{1b}", throughApp: true)
         try wait(for: "关闭正在识别的预览") { events.popover?.isShown == false }
@@ -134,8 +119,7 @@ extension PanelTests {
         try Tests.expect(board.changeCount == blankVersion && window.isVisible &&
                          window.minSize.height > HistoryLayout.minimumHeight &&
                          (table.enclosingScrollView?.frame.height ?? 0) >= 64, "空结果保留剪贴板和面板，并为提示留足高度")
-        try Tests.expect(events.popover?.isShown == false && extract.title == "正在识别…",
-                         "已关闭的预览丢弃迟到的识别结果")
+        try Tests.expect(events.popover?.isShown == false && extract.title == "正在识别…", "已关闭的预览丢弃迟到的识别结果")
         print("PASS 关闭后台识别后的手动提取、自定义快捷键、过期请求与空结果")
     }
 }
